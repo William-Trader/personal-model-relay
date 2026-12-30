@@ -24,6 +24,18 @@ else
   echo "不支持的包管理器，请手动安装 nginx 与 python3" >&2
 fi
 
+# 网络调优（幂等，失败不阻断）：BBR + fq + 长连接友好的发送策略
+if modprobe tcp_bbr 2>/dev/null; then
+  echo tcp_bbr > /etc/modules-load.d/relay-bbr.conf
+  cat > /etc/sysctl.d/99-model-relay.conf <<'SYSCTL'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+SYSCTL
+  sysctl -p /etc/sysctl.d/99-model-relay.conf >/dev/null 2>&1 || true
+fi
+
 # token（只生成一次）
 TOKEN="${RELAY_TOKEN:-}"
 if [[ -z "$TOKEN" ]]; then TOKEN="$(openssl rand -hex 24)"; NEW_TOKEN=1; else NEW_TOKEN=0; fi
