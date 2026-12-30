@@ -1,14 +1,31 @@
-# 模型远程使用个人中转 · nginx 站点
-# 由 scripts/install-server.sh 渲染；占位符不要手工留空。
+# 模型远程使用个人中转 · nginx 站点（性能优先版）
+# 仅暴露带 token 的 /v1/ 接口；其余路径一律 404。
 map_hash_bucket_size 256;
 map_hash_max_size 8192;
 
-# token 映射表（600 权限，单独文件，便于轮换）
 include /etc/nginx/.relay-token.conf;
 
+# 每 IP 请求速率限制：挡住重试风暴 / token 泄露后的滥用
+limit_req_zone $binary_remote_addr zone=relay_rl:10m rate=20r/s;
+
+upstream relay_backend {
+    server 127.0.0.1:${RELAY_TUNNEL_PORT};
+    keepalive 32;
+}
+
 server {
-    listen ${RELAY_PUBLIC_PORT} default_server;
+    listen ${RELAY_PUBLIC_PORT} default_server reuseport backlog=4096;
     server_name _;
+    server_tokens off;
+    limit_req_status 429;
+
+    # --- 性能 ---
+    keepalive_timeout 180s;
+    keepalive_requests 100000;
+    tcp_nodelay on;
+    gzip off;
+    client_body_buffer_size 4m;
+    reset_timedout_connection on;
 
     client_max_body_size 64m;
     proxy_read_timeout 3600s;
@@ -16,39 +33,22 @@ server {
     proxy_buffering off;
     proxy_set_header X-Real-IP $remote_addr;
 
-    # 非 /v1 路径：为状态面板放行（自身不带模型能力）
-    location / {
-        proxy_pass http://127.0.0.1:${RELAY_TUNNEL_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-    }
+    access_log /var/log/nginx/access.log combined buffer=64k flush=5s;
 
     # 模型接口：必须带 token
     location /v1/ {
+        limit_req zone=relay_rl burst=40 nodelay;
         if ($relay_key_ok = 0) { return 401; }
-        proxy_pass http://127.0.0.1:${RELAY_TUNNEL_PORT};
+        proxy_pass http://relay_backend;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_socket_keepalive on;
         proxy_set_header Host $host;
+        proxy_set_header Authorization "Bearer sk-local-claude";
+        proxy_set_header x-api-key "sk-local-claude";
     }
 
-    # BEGIN panel
-    # 首页：注入「历史最高」面板脚本（需要 proxy_buffering on 才能改写响应体）
-    location = / {
-        proxy_pass http://127.0.0.1:${RELAY_TUNNEL_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header Accept-Encoding "";
-        proxy_buffering on;
-        sub_filter '</body>' '<script src="/hist/panel.js"></script></body>';
-        sub_filter_once on;
+    location / {
+        return 404;
     }
-
-    location = /hist/max {
-        proxy_pass http://127.0.0.1:${RELAY_HIST_PORT}/max;
-    }
-
-    location = /hist/panel.js {
-        proxy_pass http://127.0.0.1:${RELAY_HIST_PORT}/panel.js;
-    }
-    # END panel
 }

@@ -23,20 +23,28 @@ $argLine = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -
   $script, $ServerHost, $SshUser, $KeyPath, $RemotePort, $LocalPort
 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argLine
+# 开机 + 登录 + 每 1 分钟看门狗：只要上一个实例还活着（IgnoreNew）就不重复启动，
+# 实例一旦意外退出，最迟 1 分钟内会被下一次触发重新拉起。
+$watchdog = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `
+  -RepetitionInterval (New-TimeSpan -Minutes 1) `
+  -RepetitionDuration (New-TimeSpan -Days 3650)
 $triggers = @(
   (New-ScheduledTaskTrigger -AtStartup),
-  (New-ScheduledTaskTrigger -AtLogOn)
+  (New-ScheduledTaskTrigger -AtLogOn),
+  $watchdog
 )
 $settings = New-ScheduledTaskSettingsSet `
   -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries `
+  -StartWhenAvailable `
+  -MultipleInstances IgnoreNew `
   -RestartCount 999 `
   -RestartInterval (New-TimeSpan -Minutes 1) `
   -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
-  -Description "Personal model relay reverse SSH tunnel" -Force | Out-Null
+  -Description "Personal model relay reverse SSH tunnel (supervised, 1-min watchdog)" -Force | Out-Null
 
-Start-ScheduledTask -TaskName $TaskName
-Write-Host "Installed scheduled task '$TaskName' and started it."
+try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { Write-Host "Task registered; start deferred: $($_.Exception.Message)" }
+Write-Host "Installed scheduled task '$TaskName' (boot + logon + 1-min watchdog) and started it."
 Write-Host "Log: $HOME\relay-tunnel.log"

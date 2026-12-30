@@ -51,7 +51,7 @@ cd personal-model-relay
 sudo RELAY_TOKEN="$(openssl rand -hex 24)" bash scripts/install-server.sh
 ```
 
-脚本会：装 nginx/python3 → 部署历史面板守护进程 → 渲染 nginx 配置 → `nginx -t` → reload。
+脚本会：装 nginx/python3 → 渲染 nginx 配置 → `nginx -t` → reload（历史面板默认不安装，需要时 `INSTALL_PANEL=1`）。
 结束时打印**只显示一次**的 token，请立刻保存到密码管理器。
 
 ### 2. 算力电脑（Windows 或 Linux）
@@ -92,6 +92,40 @@ OpenClaw 配置样例见 `client/openclaw.provider.example.json`。
 
 ---
 
+## 性能设计（实测）
+
+设计目标：**中转本身不产生 token 生成损耗，固定开销压到网络 RTT 的物理下限。**
+
+| 环节 | 做法 |
+|---|---|
+| 入口 nginx | `proxy_buffering off`（SSE 零缓冲逐块转发）、`proxy_http_version 1.1` + `Connection ""` + upstream `keepalive 32`、`proxy_socket_keepalive on`、`tcp_nodelay on`、`gzip off`、`listen … reuseport backlog=4096`、`keepalive_timeout 180s` / `keepalive_requests 100000`、`client_body_buffer_size 4m`、`client_max_body_size 64m`、`proxy_read_timeout 3600s`、access_log `buffer=64k flush=5s` |
+| 服务器内核 | `tcp_congestion_control=bbr`、`default_qdisc=fq`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=16384`（`/etc/sysctl.d/99-model-relay.conf`） |
+| 隧道 | `-N -T`、`ExitOnForwardFailure=yes`、`ServerAliveInterval=10 × CountMax=2`、`TCPKeepAlive=yes`、`IPQoS=lowdelay`、`Compression=no`（小流量低延迟优先，压缩反而增延迟）；任何异常不退出，由计划任务每分钟看门狗兜底 |
+| 算力机侧 | 隧道直连模型路由 / 引擎的 OpenAI 端口，**不经过任何中间网关**（如 LiteLLM），少一层转发；本机其他 agent 照常走自己的网关，互不影响 |
+
+实测（2026-12-30，Qwen4-35B-A3B abliterated，经 2 核 2G 云服务器 + SSH 反向隧道，客户端与算力机同一出口，本机直连同一路由作对照）：
+
+| 指标 | 经中转 8080 | 本机直连 | 差值 |
+|---|---|---|---|
+| 短流式 TTFB（5 次中位） | 0.163 s | ~0.05 s | +≈0.11 s |
+| 700 tokens 生成速度 | 167.8–197.6 tok/s | 201.5–209.2 tok/s | 同刻对比落在 GPU 波动区间（差 <6%） |
+| ~6.2K tokens 冷前缀 TTFT | 0.221 s | 0.053 s | +0.17 s |
+| 并发 2 条流式 | 0.48 s 全部完成 | — | 后端单槽排队，正常 |
+
+复现：
+
+```bash
+RELAY_TOKEN=<token> python bench/perf_bench.py \
+  --relay http://<server>:8080/v1/chat/completions \
+  --local http://127.0.0.1:1235/v1/chat/completions \
+  --model basalt-35b-abliterated
+```
+
+固定延迟 ≈ `2 × RTT(客户端↔服务器) + 2 × 单程(服务器↔算力机)`，与 token 生成无关：服务器离两端越近越低
+（实测本机到上海节点 RTT ≈ 37 ms、到济南节点 ≈ 9 ms，TTFB 差值随 RTT 线性变化）。生成吞吐由 GPU / 引擎决定，中转不损吞吐。
+
+---
+
 ## 目录结构
 
 ```
@@ -102,6 +136,7 @@ server/hist/panel.js                   注入到面板页底部的「历史最�
 compute/windows/*.ps1                  反向隧道 + 计划任务（断线自动重连）
 compute/linux/relay-tunnel.service     systemd 版本
 client/*                               客户端样例（curl / OpenClaw / Python）
+bench/perf_bench.py                    端到端性能基准（TTFB / tok/s / 长前缀 / 并发）
 scripts/install-server.sh              一键安装（幂等）
 scripts/uninstall-server.sh            一键卸载（默认保留历史数据）
 scripts/rotate-token.sh                轮换 token

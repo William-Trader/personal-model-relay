@@ -6,7 +6,7 @@ set -euo pipefail
 PUBLIC_PORT="${RELAY_PUBLIC_PORT:-8080}"
 TUNNEL_PORT="${RELAY_TUNNEL_PORT:-18092}"
 HIST_PORT="${RELAY_HIST_PORT:-18094}"
-INSTALL_PANEL="${INSTALL_PANEL:-1}"
+INSTALL_PANEL="${INSTALL_PANEL:-0}"
 CONF=/etc/nginx/conf.d/llm-relay.conf
 TOKEN_CONF=/etc/nginx/.relay-token.conf
 APP=/opt/model-relay
